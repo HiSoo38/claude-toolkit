@@ -40,6 +40,8 @@ const SECRET_PATTERN =
 // 줄 세우지 않는 명령: 원격에서 계산하는 Codex (run 이 PC 전체 잠금 없이 바로 돌린다)
 const LIGHT_REMOTE = /^\s*codex\s/;
 const EMAIL_ALLOWED = /noreply|no-reply|example\.(com|org)|@anthropic\.com/;
+// 윈도우 cmd.exe 가 받는 명령 한 줄의 최대 길이(8191자)보다 조금 짧게. 이보다 길면 cmd 를 거치지 않고 실행한다.
+const CMD_LINE_LIMIT = 8000;
 // 무거운 검사 전에 필요한 남은 메모리(MB). check() 가 자원 예산으로 다시 정한다.
 let minFreeMB = 1024;
 // 검사 명령에 넘길 환경변수 (node 힙 한도 포함). check() 가 정한다.
@@ -289,17 +291,30 @@ function runCommand(name, template, hasCode, targetFiles) {
   const r = withHeavyLock(`${name} (${root})`, () => {
     waitForMemory(name);
     console.log(`> ${name}: ${command}`);
-    return spawnSync(command, {
-      cwd: root,
-      shell: true,
-      encoding: "utf8",
-      maxBuffer: 50 * 1024 * 1024,
-      env: checkEnv,
-    });
+    return spawnCommand(command);
   });
   const output = `${r.stdout || ""}${r.stderr || ""}`.trim();
   if (r.status === 0) return { name, status: "pass", note: command };
   return { name, status: "fail", note: command, detail: tail(output, 60) };
+}
+
+/**
+ * 설정의 명령 한 줄을 실행한다. 보통은 셸(shell: true)로 돌리지만, 윈도우에서 바뀐 파일이 많아 한 줄이
+ * cmd.exe 한도({@link CMD_LINE_LIMIT})를 넘으면 cmd 가 「명령줄이 너무 깁니다」로 거절한다. 그때 명령이 `node` 로
+ * 시작하면 셸 없이 node 를 직접 띄운다(프로세스 인자 한도는 약 32,000자). 그 밖의 명령은 셸로 돌려 원래 오류를 보인다.
+ */
+function spawnCommand(command) {
+  const opts = { cwd: root, encoding: "utf8", maxBuffer: 50 * 1024 * 1024, env: checkEnv };
+  const argv = process.platform === "win32" && command.length > CMD_LINE_LIMIT ? splitCommand(command) : null;
+  if (argv && argv[0] === "node") return spawnSync(process.execPath, argv.slice(1), { ...opts, shell: false });
+  return spawnSync(command, { ...opts, shell: true });
+}
+
+/** 명령 한 줄을 인자로 나눈다 — 빈칸으로 가르고, 큰따옴표로 감싼 부분은 한 인자로 둔다(따옴표는 뺀다). */
+function splitCommand(command) {
+  const args = [];
+  for (const m of command.matchAll(/"([^"]*)"|(\S+)/g)) args.push(m[1] ?? m[2]);
+  return args;
 }
 
 // 바뀐 코드 파일이 한도를 넘었고 이번 작업에서 더 길어졌으면 실패. 원래 길던 파일을 건드리기만 한 경우는 통과.
